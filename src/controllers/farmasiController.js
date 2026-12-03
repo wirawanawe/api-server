@@ -47,9 +47,46 @@ const obatJoinClause = `
             LEFT JOIN Far_TYPECRITERIA G ON O.GOLOBAT_ID = G.TYPE_OBAT_ID
             LEFT JOIN Far_Stok_Current S ON P.ElementDetailKey = S.itemID`;
 
+exports.getPenjamin = async (req, res) => {
+    try {
+        const pool = req.db;
+        if (!pool) {
+            return res.status(500).json({ message: 'Database connection failed' });
+        }
+
+        const result = await pool.request().query(`
+            SELECT
+                FP.PenjaminKey,
+                LTRIM(RTRIM(FP.Description)) AS Description,
+                ISNULL(M.Markup, 1) AS Markup,
+                M.Markup2,
+                M.Tuslah,
+                M.Tuslah_Racikan
+            FROM FAR_PENJAMIN FP
+            OUTER APPLY (
+                SELECT TOP 1 FM.Markup, FM.Markup2, FM.Tuslah, FM.Tuslah_Racikan
+                FROM FAR_MARKUP FM
+                WHERE FM.PenjaminKey = FP.PenjaminKey
+                ORDER BY CASE WHEN FM.Gol_Obat = 0 THEN 0 ELSE 1 END, FM.Gol_Obat ASC
+            ) M
+            WHERE (FP.gcrecord = 0 OR FP.gcrecord = 'False' OR FP.gcrecord IS NULL)
+              AND (FP.IsBerlaku = 1 OR FP.IsBerlaku IS NULL)
+            ORDER BY FP.PenjaminKey ASC
+        `);
+
+        res.json({
+            message: 'Data fetched successfully',
+            data: result.recordset
+        });
+    } catch (err) {
+        console.error('Error fetching FAR_PENJAMIN:', err);
+        res.status(500).json({ message: 'Server Error', error: err.message });
+    }
+};
+
 exports.getObat = async (req, res) => {
     try {
-        const { namaObat, aktif, pabrik, golongan, sortBy, sortOrder } = req.query;
+        const { namaObat, aktif, pabrik, golongan, penjaminKey, sortBy, sortOrder } = req.query;
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 10;
         const offset = (page - 1) * limit;
@@ -57,6 +94,18 @@ exports.getObat = async (req, res) => {
         const pool = req.db;
         if (!pool) {
             return res.status(500).json({ message: 'Database connection failed' });
+        }
+
+        let resolvedPenjaminKey = parseInt(penjaminKey, 10);
+        if (Number.isNaN(resolvedPenjaminKey)) {
+            const defaultPenjamin = await pool.request().query(`
+                SELECT TOP 1 PenjaminKey
+                FROM FAR_PENJAMIN
+                WHERE (gcrecord = 0 OR gcrecord = 'False' OR gcrecord IS NULL)
+                  AND (IsBerlaku = 1 OR IsBerlaku IS NULL)
+                ORDER BY PenjaminKey ASC
+            `);
+            resolvedPenjaminKey = defaultPenjamin.recordset[0]?.PenjaminKey ?? 1;
         }
 
         let filterClause = " WHERE 1=1 AND (P.GCRecord = 0 OR P.GCRecord = 'False' OR P.GCRecord IS NULL)";
@@ -95,11 +144,12 @@ exports.getObat = async (req, res) => {
         const totalRows = countResult.recordset[0].total;
         const totalPages = Math.ceil(totalRows / limit);
 
-        // 2. Get Data with Pagination + Pabrik (Far_Pabrik.KDPAB) + Golongan (GOLOBAT)
+        // 2. Get Data with Pagination + Pabrik (Far_Pabrik.KDPAB) + Golongan (GOLOBAT) + HargaJual (HNA + PPN 11% + Margin)
         const request = pool.request();
         Object.keys(inputs).forEach(key => {
             request.input(key, inputs[key].type, inputs[key].value);
         });
+        request.input('penjaminKey', sql.SmallInt, resolvedPenjaminKey);
         request.input('offset', sql.Int, offset);
         request.input('limit', sql.Int, limit);
 
@@ -120,8 +170,19 @@ exports.getObat = async (req, res) => {
                 PB.NMPAB AS Pabrik,
                 G.TYPE_OBAT_NAME AS Golongan,
                 S.stock AS Stok,
-                (SELECT TOP 1 RD.Harga FROM FAR_RESEP_DETAIL RD WHERE RD.ItemID = P.ElementDetailKey ORDER BY RD.NoInvoice DESC) AS HargaJual
+                ISNULL(M.Markup, 1) AS Markup,
+                CASE
+                    WHEN ISNULL(P.HNA, 0) > 0 THEN CEILING((P.HNA / CASE WHEN ISNULL(P.factor_3, 0) > 0 THEN P.factor_3 ELSE 1 END) * 1.11 * ISNULL(M.Markup, 1))
+                    ELSE 0
+                END AS HargaJual
             ${obatJoinClause}
+            OUTER APPLY (
+                SELECT TOP 1 FM.Markup
+                FROM FAR_MARKUP FM
+                WHERE FM.PenjaminKey = @penjaminKey
+                  AND (FM.Gol_Obat = ISNULL(O.GOLOBAT_ID, 0) OR FM.Gol_Obat = 0)
+                ORDER BY CASE WHEN FM.Gol_Obat = ISNULL(O.GOLOBAT_ID, 0) THEN 0 ELSE 1 END
+            ) M
             ${filterClause}
             ORDER BY ${finalOrder}
             OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
@@ -129,6 +190,7 @@ exports.getObat = async (req, res) => {
 
         res.json({
             message: 'Data fetched successfully',
+            penjaminKey: resolvedPenjaminKey,
             pagination: {
                 page,
                 limit,
