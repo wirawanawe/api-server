@@ -171,6 +171,7 @@ exports.getObat = async (req, res) => {
                 G.TYPE_OBAT_NAME AS Golongan,
                 S.stock AS Stok,
                 ISNULL(M.Markup, 1) AS Markup,
+                COALESCE(PO.DicsPersen, VI.vDiscPc, 0) AS DiskonPersen,
                 CASE
                     WHEN ISNULL(P.HNA, 0) > 0 THEN CEILING((P.HNA / CASE WHEN ISNULL(P.factor_3, 0) > 0 THEN P.factor_3 ELSE 1 END) * 1.11 * ISNULL(M.Markup, 1))
                     ELSE 0
@@ -183,6 +184,19 @@ exports.getObat = async (req, res) => {
                   AND (FM.Gol_Obat = ISNULL(O.GOLOBAT_ID, 0) OR FM.Gol_Obat = 0)
                 ORDER BY CASE WHEN FM.Gol_Obat = ISNULL(O.GOLOBAT_ID, 0) THEN 0 ELSE 1 END
             ) M
+            OUTER APPLY (
+                SELECT TOP 1 PD.DicsPersen
+                FROM PODetail PD
+                WHERE PD.IDItem = P.ElementDetailKey
+                  AND (PD.GCRecord = 0 OR PD.GCRecord = 'False' OR PD.GCRecord IS NULL)
+                ORDER BY PD.IDPODetail DESC
+            ) PO
+            OUTER APPLY (
+                SELECT TOP 1 FVI.vDiscPc
+                FROM FAR_VENDOR_ITEM FVI
+                WHERE FVI.ELEMENTDETAILKEY = P.ElementDetailKey
+                ORDER BY FVI.IDVENDOR ASC
+            ) VI
             ${filterClause}
             ORDER BY ${finalOrder}
             OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
